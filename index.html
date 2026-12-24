@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blind Brush: two AI painters, one vote</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,700&display=swap" rel="stylesheet">
+<script defer src="https://cdn.jsdelivr.net/npm/@pollinations/ui@0.1.0-alpha.20/dist/connect.js"></script>
+<style>
+:root{--wall:#1f3d3a;--ink:#f3f7f4;--soft:#a9c4bd;--gold:#e3b04b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--wall);color:var(--ink);font:16px/1.5 'Bricolage Grotesque',system-ui,sans-serif;padding:16px}
+main{max-width:1000px;margin:auto}
+header,.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+header{justify-content:space-between}
+h1{font-size:clamp(2rem,6vw,3.4rem);margin:0;line-height:1}
+input,select,button{font:inherit;padding:9px 12px;border-radius:4px;border:1px solid var(--soft);background:#fff;color:#14201e}
+button{cursor:pointer;background:var(--gold);border-color:var(--gold);font-weight:700}
+button:disabled{opacity:.45;cursor:default}
+#theme{flex:1;min-width:220px}
+.wall{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:24px;margin:20px 0}
+figure{margin:0}
+canvas{width:100%;aspect-ratio:1;background:#fff;border:12px solid #6b4a24;outline:3px solid var(--gold);box-shadow:0 18px 30px #0007;display:block}
+figcaption{margin-top:12px}
+figcaption p{margin:4px 0;color:var(--soft);min-height:3em}
+a{color:var(--gold)}
+body.stage .setup{display:none}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Blind Brush</h1><polli-connect></polli-connect></header>
+<p>Two AI painters get the same theme and paint it stroke by stroke. Vote for the better one, then find out who painted it.</p>
+<div class="row setup">
+  <input id="theme" maxlength="120" value="a cat on a rooftop at dusk" aria-label="Theme">
+  <button id="dice">Random theme</button>
+</div>
+<div class="row setup" style="margin-top:10px">
+  <label>Painter 1 <select id="m0"></select></label>
+  <label>Painter 2 <select id="m1"></select></label>
+  <label>Turns <select id="turns"><option>4</option><option selected>8</option><option>12</option></select></label>
+  <label>Speed <select id="speed"><option value="6">Slow</option><option value="14" selected>Normal</option><option value="50">Fast</option></select></label>
+</div>
+<div class="row" style="margin-top:12px">
+  <button id="go">Start painting</button>
+  <button id="stop" disabled>Stop</button>
+  <button id="replay" disabled>Replay</button>
+  <button id="stage">Stream mode</button>
+  <span id="status" role="status"></span>
+</div>
+<div class="wall" id="wall"></div>
+<p id="score"></p>
+<p><small>Each turn spends Pollen from your own balance. Built with <a href="https://pollinations.ai" target="_blank" rel="noopener">pollinations.ai</a></small></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const connect = document.querySelector('polli-connect');
+const API = 'https://gen.pollinations.ai';
+const DEFAULTS = ['openai/gpt-6-luna', 'z-ai/glm-5.3-flash'];
+const THEMES = ['a lighthouse in a storm','a fox asleep in snow','a floating island with one tree','a robot watering flowers','a night market in the rain','a whale above the clouds'];
+let painters = [], busy = false, abort, voted = false;
+
+async function loadModels() {
+  let ids = DEFAULTS;
+  try {
+    const list = await (await fetch(API + '/models')).json();
+    ids = list.filter(m => !m.paid_only && !m.community && m.input_modalities?.includes('image')
+      && m.output_modalities?.includes('text')).map(m => m.name);
+  } catch {}
+  [0, 1].forEach(i => {
+    $('m' + i).replaceChildren(...ids.map(id => new Option(id)));
+    $('m' + i).value = ids.includes(DEFAULTS[i]) ? DEFAULTS[i] : ids[i % ids.length];
+  });
+}
+
+function makePainters() {
+  $('wall').replaceChildren();
+  // Random sides keep the vote blind
+  const models = [$('m0').value, $('m1').value].sort(() => Math.random() - .5);
+  painters = models.map((model, i) => {
+    const fig = document.createElement('figure');
+    fig.innerHTML = '<canvas width="512" height="512"></canvas><figcaption><strong></strong><p></p><button disabled>Vote for this one</button></figcaption>';
+    $('wall').append(fig);
+    const p = { model, strokes: [], canvas: fig.querySelector('canvas'), name: fig.querySelector('strong'),
+      note: fig.querySelector('p'), vote: fig.querySelector('button') };
+    p.ctx = p.canvas.getContext('2d');
+    p.name.textContent = 'Painter ' + 'AB'[i];
+    p.vote.onclick = () => vote(p);
+    clear(p);
+    return p;
+  });
+}
+
+function clear(p) { p.ctx.fillStyle = '#fff'; p.ctx.fillRect(0, 0, 512, 512); }
+const frame = () => new Promise(requestAnimationFrame);
+const num = (v, max = 512) => Math.max(0, Math.min(max, Number(v) || 0));
+
+async function draw(p, s, signal) {
+  let pts = Array.isArray(s.points) ? s.points.map(q => [num(q?.[0]), num(q?.[1])]) : [];
+  if (s.type === 'circle') {
+    const r = num(s.r);
+    pts = Array.from({ length: 49 }, (_, i) => [num(s.x) + r * Math.cos(i / 48 * 6.283), num(s.y) + r * Math.sin(i / 48 * 6.283)]);
+  }
+  if (pts.length < 2) return;
+  const c = p.ctx;
+  c.strokeStyle = c.fillStyle = /^#[0-9a-f]{6}$/i.test(s.color) ? s.color : '#333333';
+  c.lineWidth = num(s.width, 60) || 4;
+  c.lineCap = c.lineJoin = 'round';
+  const step = Number($('speed').value);
+  for (let i = 1; i < pts.length; i++) {
+    const [ax, ay] = pts[i - 1], [bx, by] = pts[i];
+    const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / step));
+    for (let t = 1; t <= n; t++) {
+      if (signal?.aborted) return;
+      c.beginPath();
+      c.moveTo(ax + (bx - ax) * (t - 1) / n, ay + (by - ay) * (t - 1) / n);
+      c.lineTo(ax + (bx - ax) * t / n, ay + (by - ay) * t / n);
+      c.stroke();
+      await frame();
+    }
+  }
+  if (s.fill) {
+    c.beginPath();
+    pts.forEach(([x, y]) => c.lineTo(x, y));
+    c.fill();
+  }
+}
+
+const SYSTEM = `You are a painter working on a 512x512 canvas (origin top-left). You see the canvas before each turn.
+Paint large background areas first, then subjects, then details. Fix earlier mistakes by painting over them.
+Reply only with JSON: {"note":"one short sentence on what you are painting","done":false,"strokes":[
+{"type":"line","color":"#rrggbb","width":8,"points":[[x,y],[x,y]],"fill":false},
+{"type":"circle","color":"#rrggbb","width":4,"x":0,"y":0,"r":20,"fill":true}]}
+"fill":true fills the shape. At most 12 strokes per turn. Set done to true when finished.`;
+
+async function ask(p, theme, turn, turns, signal) {
+  const small = document.createElement('canvas');
+  small.width = small.height = 384;
+  small.getContext('2d').drawImage(p.canvas, 0, 0, 384, 384);
+  const res = await fetch(API + '/v1/chat/completions', {
+    method: 'POST', signal,
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + connect.apiKey },
+    body: JSON.stringify({
+      model: p.model, max_tokens: 4000, response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: SYSTEM },
+        { role: 'user', content: [
+          { type: 'text', text: `Theme: ${theme}. Turn ${turn} of ${turns}. The image may be scaled down; keep using 512x512 coordinates.` },
+          { type: 'image_url', image_url: { url: small.toDataURL('image/jpeg', .85) } }
+        ] }
+      ]
+    })
+  });
+  if (!res.ok) {
+    const why = { 401: 'Please sign in again.', 402: 'Not enough Pollen for this model.', 429: 'Too many requests. Wait a moment.' };
+    throw new Error(why[res.status] || 'Request failed (' + res.status + ').');
+  }
+  const text = (await res.json()).choices?.[0]?.message?.content || '';
+  return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+}
+
+async function paint(p, theme, turns, signal) {
+  let failures = 0;
+  for (let turn = 1; turn <= turns && !signal.aborted; turn++) {
+    p.note.textContent = `Turn ${turn}/${turns}: thinking…`;
+    try {
+      const reply = await ask(p, theme, turn, turns, signal);
+      p.note.textContent = `Turn ${turn}/${turns}: ${String(reply.note || '')}`;
+      for (const s of (reply.strokes || []).slice(0, 12)) {
+        if (!s || signal.aborted) continue;
+        p.strokes.push(s);
+        await draw(p, s, signal);
+      }
+      if (reply.done) break;
+    } catch (e) {
+      if (signal.aborted) break;
+      // One retry for an unreadable reply; stop on anything else
+      if (e instanceof SyntaxError && ++failures < 2) continue;
+      p.note.textContent = e.message;
+      return false;
+    }
+  }
+  return p.strokes.length > 0;
+}
+
+function lock(on) {
+  busy = on;
+  ['go', 'replay', 'theme', 'm0', 'm1', 'turns'].forEach(id => $(id).disabled = on);
+  $('stop').disabled = !on;
+}
+
+$('go').onclick = async () => {
+  if (busy) return;
+  if (!connect.apiKey) return $('status').textContent = 'Sign in with Pollinations first (top right).';
+  const theme = $('theme').value.trim();
+  if (!theme) return $('status').textContent = 'Type a theme first.';
+  abort = new AbortController();
+  voted = false;
+  makePainters();
+  lock(true);
+  $('status').textContent = 'Painting…';
+  const ok = await Promise.all(painters.map(p => paint(p, theme, Number($('turns').value), abort.signal)));
+  lock(false);
+  painters.forEach((p, i) => {
+    p.vote.disabled = !ok.every(Boolean);
+    const save = document.createElement('button');
+    save.textContent = 'Save PNG';
+    save.onclick = () => Object.assign(document.createElement('a'), { href: p.canvas.toDataURL(), download: `painting-${i + 1}.png` }).click();
+    p.vote.after(' ', save);
+  });
+  $('status').textContent = ok.every(Boolean) ? 'Done. Which one is better?' : 'Finished with a problem, so there is no vote this round.';
+};
+
+$('stop').onclick = () => abort.abort();
+$('replay').onclick = async () => {
+  lock(true);
+  abort = new AbortController();
+  painters.forEach(clear);
+  await Promise.all(painters.map(async p => { for (const s of p.strokes) await draw(p, s, abort.signal); }));
+  lock(false);
+};
+$('dice').onclick = () => { if (!busy) $('theme').value = THEMES[Math.floor(Math.random() * THEMES.length)]; };
+$('stage').onclick = () => {
+  const on = document.body.classList.toggle('stage');
+  $('stage').textContent = on ? 'Exit stream mode' : 'Stream mode';
+};
+
+function readScore() {
+  try { return JSON.parse(localStorage.getItem('score')) || {}; } catch { return {}; }
+}
+function showScore(s = readScore()) {
+  const rows = Object.entries(s).sort((a, b) => b[1] - a[1]).map(([m, n]) => `${m}: ${n}`);
+  $('score').textContent = rows.length ? 'Your votes so far. ' + rows.join(', ') : '';
+}
+function vote(winner) {
+  if (voted) return;
+  voted = true;
+  painters.forEach((p, i) => {
+    p.name.textContent = `Painter ${'AB'[i]} was ${p.model}` + (p === winner ? ' 🏆' : '');
+    p.vote.disabled = true;
+  });
+  const s = readScore();
+  s[winner.model] = (s[winner.model] || 0) + 1;
+  try { localStorage.setItem('score', JSON.stringify(s)); } catch {}
+  showScore(s);
+}
+
+loadModels();
+makePainters();
+showScore();
+</script>
+</body>
+</html>
